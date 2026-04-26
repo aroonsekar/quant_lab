@@ -47,9 +47,21 @@ def _generate_signals(close: pd.Series, params) -> tuple[pd.Series, pd.Series]:
             slow_window=params.slow_period,
             signal_window=params.signal_period,
         )
-        # Enter when MACD histogram crosses above zero (momentum turning bullish)
-        entries = macd.macd_crossed_above(macd.signal)
-        exits = macd.macd_crossed_below(macd.signal)
+        # Bullish crossover signal
+        raw_entries = macd.macd_crossed_above(macd.signal)
+        raw_exits   = macd.macd_crossed_below(macd.signal)
+
+        # 200-day MA trend filter (document recommendation):
+        # Only take longs when price is above the 200-day MA — avoids fighting the macro trend.
+        # Falls back gracefully if fewer than 200 bars of data are available.
+        trend_window = getattr(params, "trend_filter_window", 200)
+        if trend_window and len(close) > trend_window:
+            trend_ma = vbt.MA.run(close, window=trend_window).ma
+            above_trend = close > trend_ma
+            entries = raw_entries & above_trend
+        else:
+            entries = raw_entries
+        exits = raw_exits
 
     elif indicator_type == "ATR_TRAILING":
         # Trend: price above its MA = bullish bias
@@ -63,8 +75,21 @@ def _generate_signals(close: pd.Series, params) -> tuple[pd.Series, pd.Series]:
     return entries, exits
 
 
-def _build_portfolio(close, entries, exits, tp_pct, sl_pct, init_cash=1000.0):
-    """Builds a VectorBT portfolio from signals and risk parameters."""
+def _build_portfolio(
+    close,
+    entries,
+    exits,
+    tp_pct,
+    sl_pct,
+    init_cash: float = 10_000.0,
+    fees_pct: float = 0.001,
+    slippage_pct: float = 0.0005,
+):
+    """
+    Builds a VectorBT portfolio from signals and risk parameters.
+    fees_pct     : commission per trade (default 0.1% each side — realistic retail broker)
+    slippage_pct : price slippage per fill (default 0.05% — accounts for gap risk)
+    """
     return vbt.Portfolio.from_signals(
         close=close,
         entries=entries,
@@ -72,9 +97,10 @@ def _build_portfolio(close, entries, exits, tp_pct, sl_pct, init_cash=1000.0):
         init_cash=init_cash,
         size=1.0,
         size_type="percent",
-        tp_stop=tp_pct / 100.0,
-        sl_stop=sl_pct / 100.0,
-        fees=0.0,
+        tp_stop=tp_pct / 100.0 if tp_pct else None,
+        sl_stop=sl_pct / 100.0 if sl_pct else None,
+        fees=fees_pct,
+        slippage=slippage_pct,
         freq="1D",
     )
 
@@ -83,14 +109,32 @@ def _build_portfolio(close, entries, exits, tp_pct, sl_pct, init_cash=1000.0):
 # Public API
 # ---------------------------------------------------------------------------
 
-def run_backtest(schema: StrategySchema, price_data: pd.DataFrame) -> vbt.Portfolio:
+def run_backtest(
+    schema: StrategySchema,
+    price_data: pd.DataFrame,
+    fees_pct: float = 0.001,
+    slippage_pct: float = 0.0005,
+) -> vbt.Portfolio:
     """
     Translates the validated strategy schema into VectorBT signals and runs a backtest.
-    Returns a vbt.Portfolio object.
+
+    Args:
+        schema       : validated StrategySchema
+        price_data   : OHLCV DataFrame from yfinance
+        fees_pct     : commission rate per trade (default 0.1% — realistic retail)
+        slippage_pct : slippage per fill (default 0.05% — covers gap risk on volatile stocks)
+
+    Returns:
+        vbt.Portfolio object
     """
     close = price_data["Close"]
     entries, exits = _generate_signals(close, schema.strategy_params)
-    return _build_portfolio(close, entries, exits, schema.take_profit_pct, schema.stop_loss_pct)
+    return _build_portfolio(
+        close, entries, exits,
+        schema.take_profit_pct, schema.stop_loss_pct,
+        fees_pct=fees_pct,
+        slippage_pct=slippage_pct,
+    )
 
 
 def run_screener(
@@ -225,12 +269,14 @@ def walk_forward_backtest(
             fold_metrics.append({
                 "Fold": i + 1,
                 "Train Period": f"{train_close.index[0].date()} → {train_close.index[-1].date()}",
-                "Test Period": f"{test_close.index[0].date()} → {test_close.index[-1].date()}",
+                "Test Period":  f"{test_close.index[0].date()} → {test_close.index[-1].date()}",
                 "Train Return (%)": round(float(train_pf.total_return()) * 100, 2),
                 "Test Return (%)": round(float(test_pf.total_return()) * 100, 2),
-                "Test Trades": int(test_pf.trades.count()),
+                "Test Trades":  int(test_pf.trades.count()),
                 "Test Win Rate (%)": round(float(test_pf.trades.win_rate()) * 100, 2)
                                      if test_pf.trades.count() > 0 else 0.0,
+                # Low-N flag: < 3 trades in a fold is statistically unreliable (per Nvidia doc)
+                "Low Trade Warning": int(test_pf.trades.count()) < 3,
             })
 
             equity_curves.append(test_pf.value())

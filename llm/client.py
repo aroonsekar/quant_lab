@@ -12,9 +12,14 @@ load_dotenv()
 
 api_key = os.getenv("GROQ_API_KEY")
 if not api_key or api_key == "your_groq_api_key_here":
-    raise ValueError("CRITICAL: GROQ_API_KEY is missing or invalid in the .env file.")
-
-client = Groq(api_key=api_key)
+    import warnings
+    warnings.warn(
+        "GROQ_API_KEY is missing or not set. AI features (strategy generation, analysis) will be disabled.",
+        stacklevel=2,
+    )
+    client = None
+else:
+    client = Groq(api_key=api_key)
 
 
 def generate_strategy(prompt: str) -> StrategySchema:
@@ -46,6 +51,8 @@ def generate_strategy(prompt: str) -> StrategySchema:
     4. Apply sensible defaults for any unspecified parameters.
     """
 
+    if client is None:
+        raise RuntimeError("AI features require a GROQ_API_KEY. Add it to your .env file and restart the app.")
     try:
         response = client.chat.completions.create(
             messages=[
@@ -98,6 +105,8 @@ def analyze_backtest(schema: StrategySchema, metrics: dict) -> str:
     {metrics_str}
     """
 
+    if client is None:
+        raise RuntimeError("AI features require a GROQ_API_KEY. Add it to your .env file and restart the app.")
     try:
         response = client.chat.completions.create(
             messages=[
